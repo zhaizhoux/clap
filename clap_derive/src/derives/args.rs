@@ -45,7 +45,12 @@ pub(crate) fn derive_args(input: &DeriveInput) -> Result<TokenStream, syn::Error
             let fields = fields
                 .iter()
                 .map(|field| {
-                    let item = Item::from_args_field(field, item.casing(), item.env_casing())?;
+                    let item = Item::from_args_field(
+                        field,
+                        item.casing(),
+                        item.env_casing(),
+                        item.has_generics(),
+                    )?;
                     Ok((field, item))
                 })
                 .collect::<Result<Vec<_>, syn::Error>>()?;
@@ -786,7 +791,12 @@ pub(crate) fn collect_args_fields<'a>(
         .named
         .iter()
         .map(|field| {
-            let item = Item::from_args_field(field, item.casing(), item.env_casing())?;
+            let item = Item::from_args_field(
+                field,
+                item.casing(),
+                item.env_casing(),
+                item.has_generics(),
+            )?;
             Ok((field, item))
         })
         .collect()

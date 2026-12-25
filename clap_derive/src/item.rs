@@ -51,6 +51,14 @@ pub(crate) struct Item {
     group_methods: Vec<Method>,
     kind: Sp<Kind>,
     defer: Option<Sp<bool>>,
+    has_generics: bool,
+}
+
+fn has_generic_params(generics: &syn::Generics) -> bool {
+    generics
+        .params
+        .iter()
+        .any(|p| matches!(p, syn::GenericParam::Type(_) | syn::GenericParam::Const(_)))
 }
 
 impl Item {
@@ -63,6 +71,7 @@ impl Item {
         let kind = Sp::new(Kind::Command(Sp::new(Ty::Other, span)), span);
 
         let mut res = Self::new(name, ident, None, argument_casing, env_casing, kind);
+        res.has_generics = has_generic_params(&input.generics);
         let parsed_attrs = ClapAttr::parse_all(attrs)?;
         res.infer_kind(&parsed_attrs)?;
         res.push_attrs(&parsed_attrs)?;
@@ -84,6 +93,7 @@ impl Item {
         let kind = Sp::new(Kind::Command(Sp::new(Ty::Other, span)), span);
 
         let mut res = Self::new(name, ident, None, argument_casing, env_casing, kind);
+        res.has_generics = has_generic_params(&input.generics);
         let parsed_attrs = ClapAttr::parse_all(attrs)?;
         res.infer_kind(&parsed_attrs)?;
         res.push_attrs(&parsed_attrs)?;
@@ -123,6 +133,7 @@ impl Item {
         variant: &Variant,
         struct_casing: Sp<CasingStyle>,
         env_casing: Sp<CasingStyle>,
+        has_generics: bool,
     ) -> Result<Self, syn::Error> {
         let name = variant.ident.clone();
         let ident = variant.ident.clone();
@@ -144,6 +155,7 @@ impl Item {
             env_casing,
             kind,
         );
+        res.has_generics = has_generics;
         let parsed_attrs = ClapAttr::parse_all(&variant.attrs)?;
         res.infer_kind(&parsed_attrs)?;
         res.push_attrs(&parsed_attrs)?;
@@ -205,6 +217,7 @@ impl Item {
         field: &Field,
         struct_casing: Sp<CasingStyle>,
         env_casing: Sp<CasingStyle>,
+        has_generics: bool,
     ) -> Result<Self, syn::Error> {
         let name = field.ident.clone().unwrap();
         let ident = field.ident.clone().unwrap();
@@ -219,6 +232,7 @@ impl Item {
             env_casing,
             kind,
         );
+        res.has_generics = has_generics;
         let parsed_attrs = ClapAttr::parse_all(&field.attrs)?;
         res.infer_kind(&parsed_attrs)?;
         res.push_attrs(&parsed_attrs)?;
@@ -256,6 +270,10 @@ impl Item {
         Ok(res)
     }
 
+    pub(crate) fn has_generics(&self) -> bool {
+        self.has_generics
+    }
+
     fn new(
         name: Name,
         ident: Ident,
@@ -286,6 +304,7 @@ impl Item {
             group_methods: vec![],
             kind,
             defer: None,
+            has_generics: false,
         }
     }
 
@@ -577,26 +596,40 @@ impl Item {
                         quote!(<#ty as ::std::default::Default>::default())
                     };
 
-                    let val = if attrs
+                    let is_value_enum = attrs
                         .iter()
-                        .any(|a| a.magic == Some(MagicAttrName::ValueEnum))
-                    {
+                        .any(|a| a.magic == Some(MagicAttrName::ValueEnum));
+                    let compute = if is_value_enum {
                         quote_spanned!(attr.name.span()=> {
-                            static DEFAULT_VALUE: ::std::sync::OnceLock<String> = ::std::sync::OnceLock::new();
-                            let s = DEFAULT_VALUE.get_or_init(|| {
-                                let val: #ty = #val;
-                                clap::ValueEnum::to_possible_value(&val).unwrap().get_name().to_owned()
-                            });
-                            let s: &'static str = &*s;
+                            let val: #ty = #val;
+                            clap::ValueEnum::to_possible_value(&val).unwrap().get_name().to_owned()
+                        })
+                    } else {
+                        quote_spanned!(attr.name.span()=> {
+                            let val: #ty = #val;
+                            ::std::string::ToString::to_string(&val)
+                        })
+                    };
+
+                    let val = if self.has_generics {
+                        quote_spanned!(attr.name.span()=> {
+                            static DEFAULT_VALUES: ::std::sync::Mutex<::std::collections::BTreeSet<&'static str>> =
+                                ::std::sync::Mutex::new(::std::collections::BTreeSet::new());
+                            let s: ::std::string::String = #compute;
+                            let mut set = DEFAULT_VALUES.lock().unwrap_or_else(|e| e.into_inner());
+                            let s: &'static str = if let Some(&cached) = set.get(s.as_str()) {
+                                cached
+                            } else {
+                                let leaked: &'static str = ::std::boxed::Box::leak(s.into_boxed_str());
+                                set.insert(leaked);
+                                leaked
+                            };
                             s
                         })
                     } else {
                         quote_spanned!(attr.name.span()=> {
                             static DEFAULT_VALUE: ::std::sync::OnceLock<String> = ::std::sync::OnceLock::new();
-                            let s = DEFAULT_VALUE.get_or_init(|| {
-                                let val: #ty = #val;
-                                ::std::string::ToString::to_string(&val)
-                            });
+                            let s = DEFAULT_VALUE.get_or_init(|| #compute);
                             let s: &'static str = &*s;
                             s
                         })
@@ -635,39 +668,61 @@ impl Item {
 
                     // Use `Borrow<#inner_type>` so we accept `&Vec<#inner_type>` and
                     // `Vec<#inner_type>`.
-                    let val = if attrs
+                    let iter_fn = if attrs
                         .iter()
                         .any(|a| a.magic == Some(MagicAttrName::ValueEnum))
                     {
+                        quote_spanned!(attr.name.span()=>
+                            fn iter_to_vals<T>(iterable: impl IntoIterator<Item = T>) -> impl Iterator<Item=String>
+                            where
+                                T: ::std::borrow::Borrow<#inner_type>
+                            {
+                                iterable
+                                    .into_iter()
+                                    .map(|val| {
+                                        clap::ValueEnum::to_possible_value(val.borrow()).unwrap().get_name().to_owned()
+                                    })
+                            }
+                        )
+                    } else {
+                        quote_spanned!(attr.name.span()=>
+                            fn iter_to_vals<T>(iterable: impl IntoIterator<Item = T>) -> impl Iterator<Item=String>
+                            where
+                                T: ::std::borrow::Borrow<#inner_type>
+                            {
+                                iterable.into_iter().map(|val| val.borrow().to_string())
+                            }
+                        )
+                    };
+
+                    let val = if self.has_generics {
                         quote_spanned!(attr.name.span()=> {
                             {
-                                fn iter_to_vals<T>(iterable: impl IntoIterator<Item = T>) -> impl Iterator<Item=String>
-                                where
-                                    T: ::std::borrow::Borrow<#inner_type>
-                                {
-                                    iterable
-                                        .into_iter()
-                                        .map(|val| {
-                                            clap::ValueEnum::to_possible_value(val.borrow()).unwrap().get_name().to_owned()
-                                        })
-                                }
+                                #iter_fn
 
-                                static DEFAULT_STRINGS: ::std::sync::OnceLock<Vec<String>> = ::std::sync::OnceLock::new();
-                                static DEFAULT_VALUES: ::std::sync::OnceLock<Vec<&str>> = ::std::sync::OnceLock::new();
-                                DEFAULT_VALUES.get_or_init(|| {
-                                    DEFAULT_STRINGS.get_or_init(|| iter_to_vals(#expr).collect()).iter().map(::std::string::String::as_str).collect()
-                                }).iter().copied()
+                                static DEFAULT_STRINGS: ::std::sync::Mutex<::std::collections::BTreeSet<&'static str>> =
+                                    ::std::sync::Mutex::new(::std::collections::BTreeSet::new());
+                                let raw: ::std::vec::Vec<::std::string::String> = iter_to_vals(#expr).collect();
+                                let mut set = DEFAULT_STRINGS.lock().unwrap_or_else(|e| e.into_inner());
+                                let vals: ::std::vec::Vec<&'static str> = raw
+                                    .into_iter()
+                                    .map(|s| {
+                                        if let Some(&cached) = set.get(s.as_str()) {
+                                            cached
+                                        } else {
+                                            let leaked: &'static str = ::std::boxed::Box::leak(s.into_boxed_str());
+                                            set.insert(leaked);
+                                            leaked
+                                        }
+                                    })
+                                    .collect();
+                                vals
                             }
                         })
                     } else {
                         quote_spanned!(attr.name.span()=> {
                             {
-                                fn iter_to_vals<T>(iterable: impl IntoIterator<Item = T>) -> impl Iterator<Item=String>
-                                where
-                                    T: ::std::borrow::Borrow<#inner_type>
-                                {
-                                    iterable.into_iter().map(|val| val.borrow().to_string())
-                                }
+                                #iter_fn
 
                                 static DEFAULT_STRINGS: ::std::sync::OnceLock<Vec<String>> = ::std::sync::OnceLock::new();
                                 static DEFAULT_VALUES: ::std::sync::OnceLock<Vec<&str>> = ::std::sync::OnceLock::new();
@@ -709,25 +764,61 @@ impl Item {
                         .iter()
                         .any(|a| a.magic == Some(MagicAttrName::ValueEnum))
                     {
-                        quote_spanned!(attr.name.span()=> {
-                            static DEFAULT_VALUE: ::std::sync::OnceLock<String> = ::std::sync::OnceLock::new();
-                            let s = DEFAULT_VALUE.get_or_init(|| {
-                                let val: #ty = #val;
-                                clap::ValueEnum::to_possible_value(&val).unwrap().get_name().to_owned()
-                            });
-                            let s: &'static str = &*s;
-                            s
-                        })
+                        let compute = quote_spanned!(attr.name.span()=> {
+                            let val: #ty = #val;
+                            clap::ValueEnum::to_possible_value(&val).unwrap().get_name().to_owned()
+                        });
+                        if self.has_generics {
+                            quote_spanned!(attr.name.span()=> {
+                                static DEFAULT_VALUES: ::std::sync::Mutex<::std::collections::BTreeSet<&'static str>> =
+                                    ::std::sync::Mutex::new(::std::collections::BTreeSet::new());
+                                let s: ::std::string::String = #compute;
+                                let mut set = DEFAULT_VALUES.lock().unwrap_or_else(|e| e.into_inner());
+                                let s: &'static str = if let Some(&cached) = set.get(s.as_str()) {
+                                    cached
+                                } else {
+                                    let leaked: &'static str = ::std::boxed::Box::leak(s.into_boxed_str());
+                                    set.insert(leaked);
+                                    leaked
+                                };
+                                s
+                            })
+                        } else {
+                            quote_spanned!(attr.name.span()=> {
+                                static DEFAULT_VALUE: ::std::sync::OnceLock<String> = ::std::sync::OnceLock::new();
+                                let s = DEFAULT_VALUE.get_or_init(|| #compute);
+                                let s: &'static str = &*s;
+                                s
+                            })
+                        }
                     } else {
-                        quote_spanned!(attr.name.span()=> {
-                            static DEFAULT_VALUE: ::std::sync::OnceLock<::std::ffi::OsString> = ::std::sync::OnceLock::new();
-                            let s = DEFAULT_VALUE.get_or_init(|| {
-                                let val: #ty = #val;
-                                ::std::ffi::OsString::from(val)
-                            });
-                            let s: &'static ::std::ffi::OsStr = &*s;
-                            s
-                        })
+                        let compute = quote_spanned!(attr.name.span()=> {
+                            let val: #ty = #val;
+                            ::std::ffi::OsString::from(val)
+                        });
+                        if self.has_generics {
+                            quote_spanned!(attr.name.span()=> {
+                                static DEFAULT_VALUES: ::std::sync::Mutex<::std::collections::BTreeSet<&'static ::std::ffi::OsStr>> =
+                                    ::std::sync::Mutex::new(::std::collections::BTreeSet::new());
+                                let s: ::std::ffi::OsString = #compute;
+                                let mut set = DEFAULT_VALUES.lock().unwrap_or_else(|e| e.into_inner());
+                                let s: &'static ::std::ffi::OsStr = if let Some(&cached) = set.get(s.as_os_str()) {
+                                    cached
+                                } else {
+                                    let leaked: &'static ::std::ffi::OsStr = ::std::boxed::Box::leak(s.into_boxed_os_str());
+                                    set.insert(leaked);
+                                    leaked
+                                };
+                                s
+                            })
+                        } else {
+                            quote_spanned!(attr.name.span()=> {
+                                static DEFAULT_VALUE: ::std::sync::OnceLock<::std::ffi::OsString> = ::std::sync::OnceLock::new();
+                                let s = DEFAULT_VALUE.get_or_init(|| #compute);
+                                let s: &'static ::std::ffi::OsStr = &*s;
+                                s
+                            })
+                        }
                     };
 
                     let raw_ident = Ident::new("default_value", attr.name.span());
@@ -763,39 +854,61 @@ impl Item {
 
                     // Use `Borrow<#inner_type>` so we accept `&Vec<#inner_type>` and
                     // `Vec<#inner_type>`.
-                    let val = if attrs
+                    let iter_fn = if attrs
                         .iter()
                         .any(|a| a.magic == Some(MagicAttrName::ValueEnum))
                     {
+                        quote_spanned!(attr.name.span()=>
+                            fn iter_to_vals<T>(iterable: impl IntoIterator<Item = T>) -> impl Iterator<Item=::std::ffi::OsString>
+                            where
+                                T: ::std::borrow::Borrow<#inner_type>
+                            {
+                                iterable
+                                    .into_iter()
+                                    .map(|val| {
+                                        clap::ValueEnum::to_possible_value(val.borrow()).unwrap().get_name().to_owned().into()
+                                    })
+                            }
+                        )
+                    } else {
+                        quote_spanned!(attr.name.span()=>
+                            fn iter_to_vals<T>(iterable: impl IntoIterator<Item = T>) -> impl Iterator<Item=::std::ffi::OsString>
+                            where
+                                T: ::std::borrow::Borrow<#inner_type>
+                            {
+                                iterable.into_iter().map(|val| val.borrow().into())
+                            }
+                        )
+                    };
+
+                    let val = if self.has_generics {
                         quote_spanned!(attr.name.span()=> {
                             {
-                                fn iter_to_vals<T>(iterable: impl IntoIterator<Item = T>) -> impl Iterator<Item=::std::ffi::OsString>
-                                where
-                                    T: ::std::borrow::Borrow<#inner_type>
-                                {
-                                    iterable
-                                        .into_iter()
-                                        .map(|val| {
-                                            clap::ValueEnum::to_possible_value(val.borrow()).unwrap().get_name().to_owned().into()
-                                        })
-                                }
+                                #iter_fn
 
-                                static DEFAULT_STRINGS: ::std::sync::OnceLock<Vec<::std::ffi::OsString>> = ::std::sync::OnceLock::new();
-                                static DEFAULT_VALUES: ::std::sync::OnceLock<Vec<&::std::ffi::OsStr>> = ::std::sync::OnceLock::new();
-                                DEFAULT_VALUES.get_or_init(|| {
-                                    DEFAULT_STRINGS.get_or_init(|| iter_to_vals(#expr).collect()).iter().map(::std::ffi::OsString::as_os_str).collect()
-                                }).iter().copied()
+                                static DEFAULT_STRINGS: ::std::sync::Mutex<::std::collections::BTreeSet<&'static ::std::ffi::OsStr>> =
+                                    ::std::sync::Mutex::new(::std::collections::BTreeSet::new());
+                                let raw: ::std::vec::Vec<::std::ffi::OsString> = iter_to_vals(#expr).collect();
+                                let mut set = DEFAULT_STRINGS.lock().unwrap_or_else(|e| e.into_inner());
+                                let vals: ::std::vec::Vec<&'static ::std::ffi::OsStr> = raw
+                                    .into_iter()
+                                    .map(|s| {
+                                        if let Some(&cached) = set.get(s.as_os_str()) {
+                                            cached
+                                        } else {
+                                            let leaked: &'static ::std::ffi::OsStr = ::std::boxed::Box::leak(s.into_boxed_os_str());
+                                            set.insert(leaked);
+                                            leaked
+                                        }
+                                    })
+                                    .collect();
+                                vals
                             }
                         })
                     } else {
                         quote_spanned!(attr.name.span()=> {
                             {
-                                fn iter_to_vals<T>(iterable: impl IntoIterator<Item = T>) -> impl Iterator<Item=::std::ffi::OsString>
-                                where
-                                    T: ::std::borrow::Borrow<#inner_type>
-                                {
-                                    iterable.into_iter().map(|val| val.borrow().into())
-                                }
+                                #iter_fn
 
                                 static DEFAULT_STRINGS: ::std::sync::OnceLock<Vec<::std::ffi::OsString>> = ::std::sync::OnceLock::new();
                                 static DEFAULT_VALUES: ::std::sync::OnceLock<Vec<&::std::ffi::OsStr>> = ::std::sync::OnceLock::new();
